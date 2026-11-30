@@ -11,6 +11,8 @@ export WORK_DIR=${WORK_DIR:-/root/autodl-tmp/pear_work}
 export CUDA_ARCH=${CUDA_ARCH:-8.9}
 export MAX_JOBS=${MAX_JOBS:-8}
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
+# Disable hf-xet when using hf-mirror.com (xet tries cas-bridge.xethub.hf.co which stalls behind domestic mirrors)
+export HF_HUB_DISABLE_XET=${HF_HUB_DISABLE_XET:-1}
 export UV_PYTHON_INSTALL_MIRROR=${UV_PYTHON_INSTALL_MIRROR:-https://registry.npmmirror.com/-/binary/python-build-standalone}
 export UV_DEFAULT_INDEX=${UV_DEFAULT_INDEX:-https://mirrors.aliyun.com/pypi/simple/}
 export PIP_INDEX_URL=${PIP_INDEX_URL:-https://mirrors.aliyun.com/pypi/simple/}
@@ -24,7 +26,7 @@ CLEAN_BUILD_CACHE=${CLEAN_BUILD_CACHE:-1}
 if [ -f /etc/network_turbo ] && [ "${USE_NETWORK_TURBO:-1}" = "1" ]; then
   # shellcheck disable=SC1091
   source /etc/network_turbo >/dev/null 2>&1 || true
-  export no_proxy="localhost,127.0.0.1,modelscope.com,aliyuncs.com,tencentyun.com,wisemodel.cn,hf-mirror.com,npmmirror.com,mirror.nju.edu.cn,pypi.org,files.pythonhosted.org,download.pytorch.org,anaconda.org,anaconda.com,flashinfer.ai"
+  export no_proxy="localhost,127.0.0.1,modelscope.com,aliyun.com,aliyuncs.com,tencentyun.com,wisemodel.cn,hf-mirror.com,npmmirror.com,mirror.nju.edu.cn,pypi.org,files.pythonhosted.org,download.pytorch.org,anaconda.org,anaconda.com,flashinfer.ai"
   export NO_PROXY="$no_proxy"
 fi
 

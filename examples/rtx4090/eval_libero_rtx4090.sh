@@ -51,7 +51,7 @@ export_results() {
     return 0
   fi
   local dst="$EXPORT_DIR/$RUN_NAME"
-  mkdir -p "$dst/val_dumps"
+  mkdir -p "$dst/val_dumps" 2>/dev/null || return 0
   cp -f "$RUN"/val_dumps/eval_* "$dst/val_dumps/" 2>/dev/null || true
   cp -f "$RUN"/progress.json "$RUN"/progress.log "$RUN"/train.log "$RUN"/metrics_*.jsonl "$dst/" 2>/dev/null || true
   if [ "$is_final" = "1" ] && [ -d "$RUN/sim" ]; then
@@ -101,4 +101,8 @@ done
 "$RAY_BIN" status --address "$RAY_ADDRESS"
 
 echo "== Running LIBERO evaluation: MODEL=$MODEL, EPISODES=$EPISODES, WEIGHT_MODE=$WEIGHT_MODE =="
-bash "$ROOT/examples/eval/eval_libero.sh" "$@"
+# Default base.yaml requests 32 TransferQueue SimpleStorage actors (32 CPUs), which starves a 20-vCPU single container
+TQ_STORAGE_UNITS=${TQ_STORAGE_UNITS:-2}
+bash "$ROOT/examples/eval/eval_libero.sh" \
+  "transfer_queue.backend.SimpleStorage.num_data_storage_units=$TQ_STORAGE_UNITS" \
+  "$@"
