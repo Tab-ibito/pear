@@ -34,9 +34,14 @@ if [ ! -d "$RUN_DIR" ]; then
   exit 0
 fi
 
+PY_BIN="${WORK_DIR}/envs/verl/bin/python"
+if [ ! -x "$PY_BIN" ]; then
+  PY_BIN=$(command -v python3)
+fi
+
 # Generate diagnostic report (report.md + report.json) on final export whenever eval records exist
 if [ "$IS_FINAL" = "1" ] && compgen -G "$RUN_DIR/val_dumps/eval_*.jsonl" >/dev/null 2>&1; then
-  python3 "$ROOT/scripts/analyze_run.py" "$RUN_DIR" \
+  "$PY_BIN" "$ROOT/scripts/analyze_run.py" "$RUN_DIR" \
     --md "$RUN_DIR/report.md" \
     --json "$RUN_DIR/report.json" >/dev/null 2>&1 || true
 fi
