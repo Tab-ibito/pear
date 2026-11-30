@@ -8,3 +8,5 @@ __pycache__/
 /3rdparty/verl/src*/
 # what npm installs for a build of the robot station's page
 /pear/deploy/station/gui/page/node_modules/
+# local experiment notes maintained across agent conversations
+/notes/

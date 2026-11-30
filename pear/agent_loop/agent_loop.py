@@ -75,7 +75,7 @@ class PearAgentLoop(ToolAgentLoop):
 
         # the episode's record for the val dumps and the evaluation's records, as a dict (verl ships extra_fields as
         # JSON); written only now: verl takes an empty extra_fields as the mark of the first generation
-        output.extra_fields["episode"] = self.episode.record()
+        output.extra_fields["episode"] = {**self.episode.record(), "end_reason": self.end_reason.value}
 
         # uid is the prompt's id, shared by the n trajectories of a group; global_steps is the training step (both from
         # verl's batch)
@@ -128,10 +128,16 @@ class PearAgentLoop(ToolAgentLoop):
         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
         # may use all of the episode's remaining budget: there is no cap per turn
         max_tokens = self.response_budget - len(agent_data.response_mask)
+        prompt_tokens_before = len(getattr(agent_data, "prompt_ids", ()))
+        start_time = time.monotonic()
         await super()._handle_generating_state(
             agent_data, {**sampling_params, "max_tokens": max_tokens}, ignore_termination
         )
-        await self._log_turn(agent_data)
+        await self._log_turn(
+            agent_data,
+            gen_seconds=time.monotonic() - start_time,
+            prompt_tokens_before=prompt_tokens_before,
+        )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
         if len(agent_data.response_mask) >= self.response_budget:  # this turn used up the episode's token budget
@@ -175,25 +181,82 @@ class PearAgentLoop(ToolAgentLoop):
         # verl's are those of the tools the row selects (extra_info.tool_selection): a prompt of PEAR's renders none
         return []
 
-    async def _log_turn(self, agent_data: AgentData) -> None:
+    async def _log_turn(
+        self,
+        agent_data: AgentData,
+        *,
+        gen_seconds: float | None = None,
+        prompt_tokens_before: int | None = None,
+    ) -> None:
         """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<pid>.jsonl: the episode's
-        uid and env args, the turn and the text."""
+        uid and env args, the turn, its text, and lightweight token/latency diagnostics."""
         # the reasoning can be read while the episodes run; the val dump has it only at the end of a validation
         if os.environ.get("PEAR_LOG_TURNS") == "0":  # PEAR_LOG_TURNS='0' in the workers' environment turns it off
             return
 
         try:  # a diagnostic: it never ends an episode
-            text = await self.loop.run_in_executor(None, self.tokenizer.decode, agent_data.response_ids)
+            response_ids = list(getattr(agent_data, "response_ids", ()))
+            response_mask = list(getattr(agent_data, "response_mask", ()))
+            text = await self.loop.run_in_executor(None, self.tokenizer.decode, response_ids)
+            think_tokens, answer_tokens, has_think_end = await self._count_think_tokens(response_ids, text)
+            cum_response_tokens = len(response_mask)
+            cum_generated_tokens = int(sum(response_mask))
             record = {
                 "time": round(time.time(), 1),
                 "uid": self.episode.uid,
                 "env": self.episode.env_args,
                 "turn": self.episode.num_chunks,
                 "text": text,
+                "gen_seconds": None if gen_seconds is None else round(gen_seconds, 3),
+                "prompt_tokens": prompt_tokens_before if prompt_tokens_before else None,
+                "response_tokens": len(response_ids),
+                "think_tokens": think_tokens,
+                "answer_tokens": answer_tokens,
+                "has_think_end": has_think_end,
+                "cum_response_tokens": cum_response_tokens,
+                "cum_generated_tokens": cum_generated_tokens,
+                "cum_obs_tokens": cum_response_tokens - cum_generated_tokens,
+                "response_budget": self.response_budget,
             }
             append_line(os.path.join(os.environ["PEAR_LOG_DIR"], f"turns_{os.getpid()}.jsonl"), json.dumps(record))
         except Exception as exc:
             logger.warning("turn log failed: %r", exc)
+
+    async def _count_think_tokens(self, response_ids: list[int], text: str) -> tuple[int, int, bool]:
+        """Splits ``response_ids`` into ``(think_tokens, answer_tokens, has_think_end)`` using the parser's THINK_END
+        marker without perturbing generation."""
+        total = len(response_ids)
+        think_end = getattr(getattr(self, "tool_parser", None), "THINK_END", None)
+        if not think_end:
+            return 0, total, False
+
+        think_end_ids = getattr(self, "_think_end_ids", None)
+        if think_end_ids is None:
+            think_end_ids = list(
+                await self.loop.run_in_executor(
+                    None, lambda: self.tokenizer.encode(think_end, add_special_tokens=False)
+                )
+            )
+            self._think_end_ids = think_end_ids
+
+        marker_len = len(think_end_ids)
+        if marker_len:
+            for idx in range(total - marker_len, -1, -1):
+                if response_ids[idx : idx + marker_len] == think_end_ids:
+                    think_tokens = idx + marker_len
+                    return think_tokens, total - think_tokens, True
+
+        if think_end in text:
+            prefix = text.rpartition(think_end)[0] + think_end
+            encoded = await self.loop.run_in_executor(
+                None, lambda: self.tokenizer.encode(prefix, add_special_tokens=False)
+            )
+            think_tokens = min(len(encoded), total)
+            return think_tokens, total - think_tokens, True
+
+        if "<think>" in text:
+            return total, 0, False
+        return 0, total, False
 
     async def _resume_generating(self, agent_data: AgentData, message: dict) -> AgentState:
         """Returns to GENERATING with one more user message (tokenized incrementally, mask 0), or ends the episode when
