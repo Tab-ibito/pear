@@ -9,6 +9,16 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd -P)
 cd "$ROOT"
 
+# Preserve venv shebang compatibility when image stores pear_work in /opt and a new instance mounts empty /root/autodl-tmp
+if [ ! -e /root/autodl-tmp/pear_work ] && [ -d /opt/pear_work ]; then
+  mkdir -p /root/autodl-tmp
+  ln -sfn /opt/pear_work /root/autodl-tmp/pear_work
+fi
+if [ ! -e /root/autodl-tmp/pear ] && [ -d /opt/pear ]; then
+  mkdir -p /root/autodl-tmp
+  ln -sfn /opt/pear /root/autodl-tmp/pear
+fi
+
 export WORK_DIR=${WORK_DIR:-/root/autodl-tmp/pear_work}
 export GPU=rtx4090
 export MODEL_FILE=${MODEL_FILE:-$ROOT/examples/models/qwen3_8_27b_pear/qwen3_8_27b_rtx4090.sh}
@@ -17,6 +27,9 @@ export EPISODES=${EPISODES:-$ROOT/pear/envs/libero/configs/libero_smoke.json}
 export EVAL_STEP=${EVAL_STEP:-0}
 export RUN=${RUN:-$WORK_DIR/runs/eval_libero_smoke}
 export ROLLOUT_NNODES=1
+# Auto-export evaluation records & diagnostic logs to AutoDL shared storage (/root/autodl-fs) for encapsulated runs
+export EXPORT_DIR=${EXPORT_DIR:-/root/autodl-fs/pear_results}
+EXPORT_SYNC_INTERVAL=${EXPORT_SYNC_INTERVAL:-60}
 
 # Container-friendly defaults for 20 vCPU / 96 GiB RAM / 48 GiB /dev/shm AutoDL instances
 export NUM_CPUS=${NUM_CPUS:-20}
@@ -30,14 +43,42 @@ export LOCAL_DIR=${LOCAL_DIR:-/var/tmp/${USER:-$(id -un)}/pear}
 
 mkdir -p "$RUN"
 RAY_BIN=$WORK_DIR/envs/verl/bin/ray
+RUN_NAME=${RUN_NAME:-$(basename "$RUN")_$(hostname -s)}
+
+export_results() {
+  local is_final=${1:-0}
+  if [ -z "${EXPORT_DIR:-}" ] || [ ! -d "$(dirname "$EXPORT_DIR")" ]; then
+    return 0
+  fi
+  local dst="$EXPORT_DIR/$RUN_NAME"
+  mkdir -p "$dst/val_dumps"
+  cp -f "$RUN"/val_dumps/eval_* "$dst/val_dumps/" 2>/dev/null || true
+  cp -f "$RUN"/progress.json "$RUN"/progress.log "$RUN"/train.log "$RUN"/metrics_*.jsonl "$dst/" 2>/dev/null || true
+  if [ "$is_final" = "1" ] && [ -d "$RUN/sim" ]; then
+    tar -czf "$dst/sim_logs.tar.gz" -C "$RUN" sim 2>/dev/null || true
+  fi
+}
 
 cleanup() {
+  if [ -n "${SYNC_PID:-}" ]; then
+    kill "$SYNC_PID" 2>/dev/null || true
+  fi
+  export_results 1 || true
   if [ -n "${RAY_NODE_PID:-}" ]; then
     kill "$RAY_NODE_PID" 2>/dev/null || true
   fi
   "$RAY_BIN" stop --force >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+if [ -n "${EXPORT_DIR:-}" ] && [ -d "$(dirname "$EXPORT_DIR")" ]; then
+  (
+    while sleep "$EXPORT_SYNC_INTERVAL"; do
+      export_results 0 || true
+    done
+  ) &
+  SYNC_PID=$!
+fi
 
 "$RAY_BIN" stop --force >/dev/null 2>&1 || true
 
