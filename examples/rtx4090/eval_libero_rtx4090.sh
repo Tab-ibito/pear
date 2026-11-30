@@ -47,16 +47,7 @@ RUN_NAME=${RUN_NAME:-$(basename "$RUN")_$(hostname -s)}
 
 export_results() {
   local is_final=${1:-0}
-  if [ -z "${EXPORT_DIR:-}" ] || [ ! -d "$(dirname "$EXPORT_DIR")" ]; then
-    return 0
-  fi
-  local dst="$EXPORT_DIR/$RUN_NAME"
-  mkdir -p "$dst/val_dumps" 2>/dev/null || return 0
-  cp -f "$RUN"/val_dumps/eval_* "$dst/val_dumps/" 2>/dev/null || true
-  cp -f "$RUN"/progress.json "$RUN"/progress.log "$RUN"/train.log "$RUN"/metrics_*.jsonl "$dst/" 2>/dev/null || true
-  if [ "$is_final" = "1" ] && [ -d "$RUN/sim" ]; then
-    tar -czf "$dst/sim_logs.tar.gz" -C "$RUN" sim 2>/dev/null || true
-  fi
+  bash "$ROOT/examples/rtx4090/export_run_results.sh" "$RUN" "$RUN_NAME" "$is_final" || true
 }
 
 cleanup() {
