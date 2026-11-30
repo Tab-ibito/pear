@@ -29,18 +29,19 @@ if [ ! -e /root/autodl-tmp/pear ] && [ -d /opt/pear ]; then
 fi
 
 case "$SHARD" in
-  spatial) EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_spatial.json ;;
-  object)  EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_object.json ;;
-  goal)    EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_goal.json ;;
-  10)      EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_10.json ;;
-  smoke)   EPISODES=$ROOT/pear/envs/libero/configs/libero_smoke.json ;;
-  all)     EPISODES=$ROOT/pear/envs/libero/configs/libero_all.json ;;
+  spatial)     EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_spatial.json ;;
+  object)      EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_object.json ;;
+  goal)        EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_goal.json ;;
+  10)          EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_10.json ;;
+  smoke)       EPISODES=$ROOT/pear/envs/libero/configs/libero_smoke.json ;;
+  baseline400) EPISODES=$ROOT/pear/envs/libero/configs/libero_baseline_400.json ;;
+  all)         EPISODES=$ROOT/pear/envs/libero/configs/libero_all.json ;;
   *)
     if [ -f "$SHARD" ]; then
       EPISODES=$SHARD
       SHARD=$(basename "$SHARD" .json)
     else
-      echo "unknown shard '$SHARD' (expected: spatial | object | goal | 10 | smoke | all | <path.json>)" >&2
+      echo "unknown shard '$SHARD' (expected: spatial | object | goal | 10 | smoke | baseline400 | all | <path.json>)" >&2
       exit 1
     fi
     ;;
