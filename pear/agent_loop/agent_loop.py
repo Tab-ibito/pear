@@ -29,6 +29,28 @@ class PearAgentLoop(ToolAgentLoop):
     # in a row fails the trajectory (and so its group)
     MAX_RESTARTS = 2
 
+    # Default inner-monologue cue for soft wrap-up (intentionally omits literal "</think>" so the tokenizer does not
+    # prematurely close the reasoning block before the model writes its brief conclusion).
+    DEFAULT_THINK_SOFT_PROMPT = (
+        "\n\nI have reasoned enough for this step. Let me briefly conclude the single best concrete action "
+        "from what I see and finish my reasoning now.\n"
+    )
+    DEFAULT_MID_THINK_HINTS = {
+        "low": (
+            "Reasoning effort for this turn is set to low. Keep your thinking brief and direct: "
+            "do not re-derive camera axes or already-known scene layout; verify the new frames, "
+            "estimate the next delta concisely, and output the json action."
+        ),
+        "medium": (
+            "Reasoning effort for this turn is set to medium. Keep your thinking concise and focused "
+            "on what changed in the new frames, avoid repetitive re-derivation, and output the json action promptly."
+        ),
+    }
+    DEFAULT_MID_THINK_STOPPED_HINT = (
+        "Reasoning effort for this turn is set to medium. The previous motion stopped before reaching the target; "
+        "briefly diagnose the contact or obstacle from the new frames without overthinking and output a clear recovery action."
+    )
+
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
 
@@ -37,6 +59,7 @@ class PearAgentLoop(ToolAgentLoop):
         self.response_budget: int | None = None  # the trajectory's response tokens (run): its tool's, else the run's
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
+        self._mid_think_hinted_next: bool = False  # whether the incoming turn carries a reduced-depth cue
 
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
@@ -49,6 +72,7 @@ class PearAgentLoop(ToolAgentLoop):
         # trajectory starts over in a new episode, the lost run discarded
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
+            self._mid_think_hinted_next = False
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -122,17 +146,98 @@ class PearAgentLoop(ToolAgentLoop):
         return state
 
     @staticmethod
-    def _turn_think_budget_config() -> tuple[int, int, int, str]:
+    def _env_int(name: str, default: int) -> int:
+        raw = os.environ.get(name)
+        return default if raw is None or raw == "" else int(raw)
+
+    @classmethod
+    def _turn_think_budget_config(cls) -> tuple[int, int, int, int, str, str]:
         """Optional per-turn thinking cap controlled via env vars (disabled when PEAR_TURN_THINK_BUDGET <= 0).
 
-        Returns ``(think_budget, start_turn, answer_budget, close_suffix)``.
+        Returns ``(think_budget, start_turn, wrapup_budget, answer_budget, soft_prompt, close_suffix)``.
+        When ``wrapup_budget > 0`` and ``soft_prompt`` is non-empty, hitting ``think_budget`` inside ``<think>``
+        injects the guided soft wrap-up prompt and grants ``wrapup_budget`` tokens to conclude naturally before
+        falling back to ``close_suffix`` + ``answer_budget``.
         """
-        think_budget = int(os.environ.get("PEAR_TURN_THINK_BUDGET", "0") or "0")
-        start_turn = int(os.environ.get("PEAR_TURN_THINK_START_TURN", "1") or "1")
-        answer_budget = int(os.environ.get("PEAR_TURN_ANSWER_BUDGET", "512") or "512")
+        think_budget = cls._env_int("PEAR_TURN_THINK_BUDGET", 0)
+        start_turn = cls._env_int("PEAR_TURN_THINK_START_TURN", 1)
+        wrapup_budget = cls._env_int("PEAR_TURN_WRAPUP_BUDGET", 512)
+        answer_budget = cls._env_int("PEAR_TURN_ANSWER_BUDGET", 512)
+        raw_soft = os.environ.get("PEAR_THINK_SOFT_PROMPT")
+        soft_prompt = cls.DEFAULT_THINK_SOFT_PROMPT if raw_soft is None else raw_soft.replace("\\n", "\n")
         raw_suffix = os.environ.get("PEAR_THINK_CLOSE_SUFFIX")
         close_suffix = "\n</think>\n\n" if raw_suffix is None else raw_suffix.replace("\\n", "\n")
-        return think_budget, start_turn, answer_budget, close_suffix
+        return think_budget, start_turn, wrapup_budget, answer_budget, soft_prompt, close_suffix
+
+    @classmethod
+    def _mid_turn_think_hint(cls, next_turn: int, prev_outcome: str | None) -> str | None:
+        """Optional intermediate-turn depth reduction directive appended to new user observations (Prefix-Cache safe).
+
+        Controlled by:
+        - ``PEAR_MID_THINK_MODE``: ``off`` (default) | ``all`` | ``adaptive`` (lighter cue on ``stopped`` outcomes)
+        - ``PEAR_MID_THINK_START_TURN`` (default ``1``, keeping Turn 0 at full depth)
+        - ``PEAR_MID_THINK_END_TURN`` (default ``0`` = no upper bound)
+        - ``PEAR_MID_THINK_EFFORT`` (default ``low``; also supports ``medium``)
+        - ``PEAR_MID_THINK_HINT`` / ``PEAR_MID_THINK_STOPPED_HINT``: custom text overrides
+        """
+        mode = (os.environ.get("PEAR_MID_THINK_MODE") or "off").strip().lower()
+        if mode in ("", "off", "0", "false", "none"):
+            return None
+        if mode not in ("all", "adaptive"):
+            raise ValueError(f"unknown PEAR_MID_THINK_MODE={mode!r} (expected: off | all | adaptive)")
+
+        start_turn = cls._env_int("PEAR_MID_THINK_START_TURN", 1)
+        end_turn = cls._env_int("PEAR_MID_THINK_END_TURN", 0)
+        if next_turn < start_turn or (end_turn > 0 and next_turn > end_turn):
+            return None
+
+        effort = (os.environ.get("PEAR_MID_THINK_EFFORT") or "low").strip().lower()
+        raw_hint = os.environ.get("PEAR_MID_THINK_HINT")
+        normal_hint = (
+            cls.DEFAULT_MID_THINK_HINTS.get(effort, cls.DEFAULT_MID_THINK_HINTS["low"])
+            if raw_hint is None
+            else raw_hint.replace("\\n", "\n")
+        )
+        if mode == "all" or prev_outcome == "reached":
+            return normal_hint or None
+
+        raw_stopped = os.environ.get("PEAR_MID_THINK_STOPPED_HINT")
+        stopped_hint = (
+            cls.DEFAULT_MID_THINK_STOPPED_HINT if raw_stopped is None else raw_stopped.replace("\\n", "\n")
+        )
+        return stopped_hint or None
+
+    @staticmethod
+    def _append_mid_turn_hint(content: Any, hint: str | None) -> Any:
+        if not hint or content is None:
+            return content
+        if isinstance(content, list):
+            return [*content, {"type": "text", "text": f"\n{hint}"}]
+        if isinstance(content, str):
+            return f"{content}\n{hint}"
+        return content
+
+    async def _sync_combined_turn(
+        self, agent_data: AgentData, combined_ids: list[int], messages_len_before: int
+    ) -> None:
+        agent_data.response_ids = list(combined_ids)
+        if getattr(self, "tool_parser", None) is None:
+            return
+        active_tools = getattr(agent_data, "_active_tools", getattr(self, "tools", None))
+        if active_tools:
+            tools = [tool.tool_schema for tool in active_tools.values()]
+        elif getattr(self, "tool", None) is not None:
+            tools = [self.tool.tool_schema]
+        else:
+            tools = []
+        combined_content, combined_calls = await self.tool_parser.extract_tool_calls(combined_ids, tools)
+        agent_data.tool_calls = combined_calls
+        if hasattr(agent_data, "messages") and hasattr(self, "_build_assistant_message"):
+            built = self._build_assistant_message(combined_content, agent_data)
+            if len(agent_data.messages) > messages_len_before:
+                agent_data.messages[-1] = built
+            else:
+                agent_data.messages.append(built)
 
     async def _get_think_end_ids(self) -> list[int]:
         think_end = getattr(getattr(self, "tool_parser", None), "THINK_END", None)
@@ -162,7 +267,7 @@ class PearAgentLoop(ToolAgentLoop):
         return think_end in text
 
     async def _inject_forced_tokens(self, agent_data: AgentData, token_ids: list[int]) -> None:
-        """Appends forced tokens (e.g. ``\\n</think>\\n\\n``) into the continuous token stream."""
+        """Appends forced tokens (e.g. soft wrap-up cue or ``\\n</think>\\n\\n``) into the continuous token stream."""
         has_logprobs = bool(getattr(agent_data, "response_logprobs", None))
         merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
             agent_data.prompt_ids,
@@ -190,9 +295,17 @@ class PearAgentLoop(ToolAgentLoop):
         # verl's response so far = every token after the initial prompt (the mask has one entry per such token, 1 for
         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. By
         # default a turn may use all of the episode's remaining budget; when PEAR_TURN_THINK_BUDGET > 0 and turn >=
-        # PEAR_TURN_THINK_START_TURN, phase 1 caps generation and force-closes </think> before a short answer phase.
+        # PEAR_TURN_THINK_START_TURN, phase 1 caps thinking, phase 2 injects a guided soft wrap-up cue inside <think>
+        # (when wrapup_budget > 0), and phase 3 falls back to forced </think> + short answer phase only if still open.
         remaining_budget = self.response_budget - len(agent_data.response_mask)
-        think_budget, start_turn, answer_budget, close_suffix = self._turn_think_budget_config()
+        (
+            think_budget,
+            start_turn,
+            wrapup_budget,
+            answer_budget,
+            soft_prompt,
+            close_suffix,
+        ) = self._turn_think_budget_config()
         current_turn = getattr(getattr(self, "episode", None), "num_chunks", 0)
         use_turn_cap = think_budget > 0 and current_turn >= start_turn and remaining_budget > think_budget
         phase1_max_tokens = min(remaining_budget, think_budget) if use_turn_cap else remaining_budget
@@ -201,11 +314,13 @@ class PearAgentLoop(ToolAgentLoop):
         messages_len_before = len(getattr(agent_data, "messages", ()))
         assistant_turns_before = getattr(agent_data, "assistant_turns", 0)
         start_time = time.monotonic()
+        soft_think_prompted = False
         forced_think_close = False
+        mid_think_hinted = bool(getattr(self, "_mid_think_hinted_next", False))
+        self._mid_think_hinted_next = False
 
-        await super()._handle_generating_state(
-            agent_data, {**sampling_params, "max_tokens": phase1_max_tokens}, ignore_termination
-        )
+        base_generate = super()._handle_generating_state
+        await base_generate(agent_data, {**sampling_params, "max_tokens": phase1_max_tokens}, ignore_termination)
 
         if (
             use_turn_cap
@@ -213,54 +328,79 @@ class PearAgentLoop(ToolAgentLoop):
             and not agent_data.tool_calls
             and len(getattr(agent_data, "response_ids", ())) >= phase1_max_tokens
         ):
-            phase1_ids = list(agent_data.response_ids)
-            has_think_end = await self._has_think_end(phase1_ids)
-            if hasattr(agent_data, "messages"):
-                del agent_data.messages[messages_len_before:]
-            if hasattr(agent_data, "assistant_turns"):
-                agent_data.assistant_turns = assistant_turns_before
+            combined_ids = list(agent_data.response_ids)
+            has_think_end = await self._has_think_end(combined_ids)
 
-            injected_ids: list[int] = []
-            if not has_think_end and close_suffix:
-                close_ids = list(
-                    await self.loop.run_in_executor(
-                        None, lambda: self.tokenizer.encode(close_suffix, add_special_tokens=False)
+            async def _continue_phase(inject_text: str | None, max_tokens: int) -> tuple[bool, int, int]:
+                """Optionally injects ``inject_text``, runs one continuation generation, and syncs combined ids.
+
+                Returns ``(injected, generated_len, requested_max_tokens)``.
+                """
+                inject_ids: list[int] = []
+                if inject_text:
+                    encoded = list(
+                        await self.loop.run_in_executor(
+                            None, lambda: self.tokenizer.encode(inject_text, add_special_tokens=False)
+                        )
                     )
-                )
-                if close_ids and len(agent_data.response_mask) + len(close_ids) < self.response_budget:
-                    await self._inject_forced_tokens(agent_data, close_ids)
-                    injected_ids = close_ids
-                    forced_think_close = True
+                    if encoded and len(agent_data.response_mask) + len(encoded) < self.response_budget:
+                        inject_ids = encoded
 
-            phase2_max_tokens = min(self.response_budget - len(agent_data.response_mask), answer_budget)
-            if phase2_max_tokens > 0:
-                await super()._handle_generating_state(
-                    agent_data, {**sampling_params, "max_tokens": phase2_max_tokens}, ignore_termination
+                avail_after_inject = self.response_budget - len(agent_data.response_mask) - len(inject_ids)
+                phase_max_tokens = min(avail_after_inject, max_tokens)
+                if phase_max_tokens <= 0:
+                    return False, 0, 0
+
+                if hasattr(agent_data, "messages"):
+                    del agent_data.messages[messages_len_before:]
+                if hasattr(agent_data, "assistant_turns"):
+                    agent_data.assistant_turns = assistant_turns_before
+
+                injected = False
+                if inject_ids:
+                    await self._inject_forced_tokens(agent_data, inject_ids)
+                    combined_ids.extend(inject_ids)
+                    injected = True
+
+                await base_generate(
+                    agent_data, {**sampling_params, "max_tokens": phase_max_tokens}, ignore_termination
                 )
-                combined_ids = phase1_ids + injected_ids + list(agent_data.response_ids)
-                agent_data.response_ids = combined_ids
-                if getattr(self, "tool_parser", None) is not None:
-                    active_tools = getattr(agent_data, "_active_tools", getattr(self, "tools", None))
-                    if active_tools:
-                        tools = [tool.tool_schema for tool in active_tools.values()]
-                    elif getattr(self, "tool", None) is not None:
-                        tools = [self.tool.tool_schema]
-                    else:
-                        tools = []
-                    combined_content, combined_calls = await self.tool_parser.extract_tool_calls(combined_ids, tools)
-                    agent_data.tool_calls = combined_calls
-                    if hasattr(agent_data, "messages") and hasattr(self, "_build_assistant_message"):
-                        built = self._build_assistant_message(combined_content, agent_data)
-                        if len(agent_data.messages) > messages_len_before:
-                            agent_data.messages[-1] = built
-                        else:
-                            agent_data.messages.append(built)
+                step_ids = list(agent_data.response_ids)
+                combined_ids.extend(step_ids)
+                await self._sync_combined_turn(agent_data, combined_ids, messages_len_before)
+                return injected, len(step_ids), phase_max_tokens
+
+            # Phase 2 (guided soft wrap-up): prompt the model inside <think> to conclude and close </think> naturally.
+            ran_soft_wrapup = False
+            soft_hit_cap = False
+            if not has_think_end and wrapup_budget > 0 and soft_prompt:
+                injected, gen_len, req_max = await _continue_phase(soft_prompt, wrapup_budget)
+                if req_max > 0:
+                    ran_soft_wrapup = True
+                    soft_think_prompted = injected
+                    soft_hit_cap = gen_len >= req_max
+                    has_think_end = await self._has_think_end(combined_ids)
+
+            # Phase 3 (safety fallback / answer continuation): run if (a) soft wrap-up wasn't used (legacy hard-close
+            # or </think> already closed mid-JSON), (b) soft wrap-up hit its cap without a parsed action, or (c) soft
+            # wrap-up stopped early while still inside <think>.
+            if (
+                not agent_data.tool_calls
+                and len(agent_data.response_mask) < self.response_budget
+                and (not ran_soft_wrapup or soft_hit_cap or not has_think_end)
+            ):
+                inject_close = close_suffix if (not has_think_end and close_suffix) else None
+                injected, _, _ = await _continue_phase(inject_close, answer_budget)
+                if injected:
+                    forced_think_close = True
 
         await self._log_turn(
             agent_data,
             gen_seconds=time.monotonic() - start_time,
             prompt_tokens_before=prompt_tokens_before,
+            soft_think_prompted=soft_think_prompted,
             forced_think_close=forced_think_close,
+            mid_think_hinted=mid_think_hinted,
         )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
@@ -299,6 +439,13 @@ class PearAgentLoop(ToolAgentLoop):
             self.end_reason = EndReason.ENV
             return AgentState.TERMINATED
 
+        hint = self._mid_turn_think_hint(self.episode.num_chunks, result.get("outcome"))
+        if hint:
+            content = self._append_mid_turn_hint(content, hint)
+            self._mid_think_hinted_next = True
+        else:
+            self._mid_think_hinted_next = False
+
         return await self._resume_generating(agent_data, {"role": "user", "content": content})
 
     def _prompt_tool_schemas(self, agent_data: AgentData) -> list[dict[str, Any]]:
@@ -311,7 +458,9 @@ class PearAgentLoop(ToolAgentLoop):
         *,
         gen_seconds: float | None = None,
         prompt_tokens_before: int | None = None,
+        soft_think_prompted: bool = False,
         forced_think_close: bool = False,
+        mid_think_hinted: bool = False,
     ) -> None:
         """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<pid>.jsonl: the episode's
         uid and env args, the turn, its text, and lightweight token/latency diagnostics."""
@@ -338,7 +487,9 @@ class PearAgentLoop(ToolAgentLoop):
                 "think_tokens": think_tokens,
                 "answer_tokens": answer_tokens,
                 "has_think_end": has_think_end,
+                "soft_think_prompted": soft_think_prompted,
                 "forced_think_close": forced_think_close,
+                "mid_think_hinted": mid_think_hinted,
                 "cum_response_tokens": cum_response_tokens,
                 "cum_generated_tokens": cum_generated_tokens,
                 "cum_obs_tokens": cum_response_tokens - cum_generated_tokens,

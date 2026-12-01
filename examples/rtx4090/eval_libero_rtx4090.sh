@@ -99,13 +99,42 @@ if [ -n "${PEAR_TURN_THINK_BUDGET:-}" ] && [ "${PEAR_TURN_THINK_BUDGET}" != "0" 
   THINK_BUDGET_ARGS+=(
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_THINK_BUDGET='${PEAR_TURN_THINK_BUDGET}'"
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_THINK_START_TURN='${PEAR_TURN_THINK_START_TURN:-1}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_WRAPUP_BUDGET='${PEAR_TURN_WRAPUP_BUDGET:-512}'"
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_ANSWER_BUDGET='${PEAR_TURN_ANSWER_BUDGET:-512}'"
   )
-  if [ -n "${PEAR_THINK_CLOSE_SUFFIX:-}" ]; then
+  if [ "${PEAR_THINK_SOFT_PROMPT+set}" = "set" ]; then
+    THINK_BUDGET_ARGS+=(
+      "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_THINK_SOFT_PROMPT='${PEAR_THINK_SOFT_PROMPT}'"
+    )
+  fi
+  if [ "${PEAR_THINK_CLOSE_SUFFIX+set}" = "set" ]; then
     THINK_BUDGET_ARGS+=(
       "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_THINK_CLOSE_SUFFIX='${PEAR_THINK_CLOSE_SUFFIX}'"
     )
   fi
+fi
+if [ -n "${PEAR_MID_THINK_MODE:-}" ] && [ "${PEAR_MID_THINK_MODE}" != "off" ]; then
+  THINK_BUDGET_ARGS+=(
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_MODE='${PEAR_MID_THINK_MODE}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_START_TURN='${PEAR_MID_THINK_START_TURN:-1}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_END_TURN='${PEAR_MID_THINK_END_TURN:-0}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_EFFORT='${PEAR_MID_THINK_EFFORT:-low}'"
+  )
+  if [ "${PEAR_MID_THINK_HINT+set}" = "set" ]; then
+    THINK_BUDGET_ARGS+=(
+      "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_HINT='${PEAR_MID_THINK_HINT}'"
+    )
+  fi
+  if [ "${PEAR_MID_THINK_STOPPED_HINT+set}" = "set" ]; then
+    THINK_BUDGET_ARGS+=(
+      "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_STOPPED_HINT='${PEAR_MID_THINK_STOPPED_HINT}'"
+    )
+  fi
+fi
+if [ -n "${PEAR_REASONING_EFFORT:-}" ]; then
+  THINK_BUDGET_ARGS+=(
+    "+data.apply_chat_template_kwargs.reasoning_effort=${PEAR_REASONING_EFFORT}"
+  )
 fi
 bash "$ROOT/examples/eval/eval_libero.sh" \
   "transfer_queue.backend.SimpleStorage.num_data_storage_units=$TQ_STORAGE_UNITS" \
