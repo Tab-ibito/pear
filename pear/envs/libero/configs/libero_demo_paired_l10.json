@@ -1,5 +1,7 @@
 {
-  "episodes": [
+  "env_class": "pear.envs.libero.env.LiberoEnv",
+  "data_source": "suite",
+  "env": [
     {
       "suite": [
         "libero_10"
