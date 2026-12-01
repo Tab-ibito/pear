@@ -94,6 +94,20 @@ done
 echo "== Running LIBERO evaluation: MODEL=$MODEL, EPISODES=$EPISODES, WEIGHT_MODE=$WEIGHT_MODE =="
 # Default base.yaml requests 32 TransferQueue SimpleStorage actors (32 CPUs), which starves a 20-vCPU single container
 TQ_STORAGE_UNITS=${TQ_STORAGE_UNITS:-2}
+THINK_BUDGET_ARGS=()
+if [ -n "${PEAR_TURN_THINK_BUDGET:-}" ] && [ "${PEAR_TURN_THINK_BUDGET}" != "0" ]; then
+  THINK_BUDGET_ARGS+=(
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_THINK_BUDGET='${PEAR_TURN_THINK_BUDGET}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_THINK_START_TURN='${PEAR_TURN_THINK_START_TURN:-1}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_TURN_ANSWER_BUDGET='${PEAR_TURN_ANSWER_BUDGET:-512}'"
+  )
+  if [ -n "${PEAR_THINK_CLOSE_SUFFIX:-}" ]; then
+    THINK_BUDGET_ARGS+=(
+      "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_THINK_CLOSE_SUFFIX='${PEAR_THINK_CLOSE_SUFFIX}'"
+    )
+  fi
+fi
 bash "$ROOT/examples/eval/eval_libero.sh" \
   "transfer_queue.backend.SimpleStorage.num_data_storage_units=$TQ_STORAGE_UNITS" \
+  "${THINK_BUDGET_ARGS[@]}" \
   "$@"

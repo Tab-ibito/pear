@@ -34,6 +34,7 @@ case "$SHARD" in
   goal)        EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_goal.json ;;
   10)          EPISODES=$ROOT/pear/envs/libero/configs/libero_shard_10.json ;;
   smoke)       EPISODES=$ROOT/pear/envs/libero/configs/libero_smoke.json ;;
+  paired20)    EPISODES=$ROOT/pear/envs/libero/configs/libero_demo_paired20.json ;;
   baseline400) EPISODES=$ROOT/pear/envs/libero/configs/libero_baseline_400.json ;;
   all)         EPISODES=$ROOT/pear/envs/libero/configs/libero_all.json ;;
   *)
