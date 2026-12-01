@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from typing import Any
@@ -29,11 +30,11 @@ class PearAgentLoop(ToolAgentLoop):
     # in a row fails the trajectory (and so its group)
     MAX_RESTARTS = 2
 
-    # Default inner-monologue cue for soft wrap-up (intentionally omits literal "</think>" so the tokenizer does not
-    # prematurely close the reasoning block before the model writes its brief conclusion).
+    # Default open-ended inner-monologue cue for soft wrap-up: omits literal "</think>" and ends mid-clause so the
+    # model must write a brief concrete target/delta decision sentence before naturally closing </think>.
     DEFAULT_THINK_SOFT_PROMPT = (
-        "\n\nI have reasoned enough for this step. Let me briefly conclude the single best concrete action "
-        "from what I see and finish my reasoning now.\n"
+        "\n\nWait—let me stop deliberating and commit to one concrete action directly. "
+        "Based on the current frames, the target relative to the gripper and my exact next action delta are:"
     )
     DEFAULT_MID_THINK_HINTS = {
         "low": (
@@ -60,6 +61,9 @@ class PearAgentLoop(ToolAgentLoop):
         self.episode: Episode | None = None  # created when a run of the trajectory starts (run)
         self.end_reason: EndReason | None = None  # how the episode ended, once it has
         self._mid_think_hinted_next: bool = False  # whether the incoming turn carries a reduced-depth cue
+        self._phys_feedback_next: bool = False  # whether the incoming turn carries a physical anomaly check
+        self._prev_state: dict[str, Any] | None = None
+        self._consecutive_stopped: int = 0
 
     async def run(self, sampling_params: dict[str, Any], **kwargs) -> AgentLoopOutput:
         # the row's tool (EpisodeDataset), the only one verl's run then parses the answers for
@@ -73,6 +77,9 @@ class PearAgentLoop(ToolAgentLoop):
         for restart in range(self.MAX_RESTARTS + 1):
             self.episode, self.end_reason = Episode(json.loads(kwargs["extra_info"]["env"])), None
             self._mid_think_hinted_next = False
+            self._phys_feedback_next = False
+            self._prev_state = None
+            self._consecutive_stopped = 0
             try:
                 output = await super().run(sampling_params, **kwargs)
                 break
@@ -128,6 +135,7 @@ class PearAgentLoop(ToolAgentLoop):
 
         # the initial observation: the task instruction and the first frames
         content, result = await self.tool.open(self.episode)
+        self._prev_state = result.get("state") if isinstance(result, dict) else None
 
         agent_data.image_data = []
         self._add_messages(
@@ -150,6 +158,105 @@ class PearAgentLoop(ToolAgentLoop):
         raw = os.environ.get(name)
         return default if raw is None or raw == "" else int(raw)
 
+    @staticmethod
+    def _env_float(name: str, default: float) -> float:
+        raw = os.environ.get(name)
+        return default if raw is None or raw == "" else float(raw)
+
+    @staticmethod
+    def _env_bool(name: str, default: bool = False) -> bool:
+        raw = os.environ.get(name)
+        if raw is None or raw == "":
+            return default
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def _extract_min_arm_z(state: dict[str, Any] | None) -> float | None:
+        if not isinstance(state, dict):
+            return None
+        zs = [
+            float(vals["z"])
+            for part, vals in state.items()
+            if "arm" in str(part).lower() and isinstance(vals, dict) and isinstance(vals.get("z"), (int, float))
+        ]
+        return min(zs) if zs else None
+
+    @staticmethod
+    def _max_arm_delta_cm(prev_state: dict[str, Any] | None, curr_state: dict[str, Any] | None) -> float | None:
+        if not isinstance(prev_state, dict) or not isinstance(curr_state, dict):
+            return None
+        dists: list[float] = []
+        for part, curr_vals in curr_state.items():
+            prev_vals = prev_state.get(part)
+            if (
+                "arm" in str(part).lower()
+                and isinstance(curr_vals, dict)
+                and isinstance(prev_vals, dict)
+                and all(isinstance(curr_vals.get(k), (int, float)) and isinstance(prev_vals.get(k), (int, float)) for k in ("x", "y", "z"))
+            ):
+                dx = float(curr_vals["x"]) - float(prev_vals["x"])
+                dy = float(curr_vals["y"]) - float(prev_vals["y"])
+                dz = float(curr_vals["z"]) - float(prev_vals["z"])
+                dists.append(math.sqrt(dx * dx + dy * dy + dz * dz))
+        return max(dists) if dists else None
+
+    @staticmethod
+    def _commanded_arm_move_cm(action: Any) -> float:
+        if not isinstance(action, dict):
+            return 0.0
+        dists = []
+        for part, vals in action.items():
+            if "arm" in str(part).lower() and isinstance(vals, dict):
+                dx = float(vals.get("x", 0.0) or 0.0)
+                dy = float(vals.get("y", 0.0) or 0.0)
+                dz = float(vals.get("z", 0.0) or 0.0)
+                dists.append(math.sqrt(dx * dx + dy * dy + dz * dz))
+        return max(dists) if dists else 0.0
+
+    def _detect_physical_feedback(
+        self, action: Any, prev_state: dict[str, Any] | None, curr_state: dict[str, Any] | None, outcome: str | None
+    ) -> str | None:
+        """Detects empty grasps and repeated blocked/stalled motions to break failure loops (opt-in via PEAR_PHYS_FEEDBACK=1)."""
+        if not self._env_bool("PEAR_PHYS_FEEDBACK", False):
+            return None
+
+        notes: list[str] = []
+
+        # 1. Empty grasp detection: commanded gripper close, previously open, now closed almost to zero width.
+        empty_width = self._env_float("PEAR_EMPTY_GRASP_WIDTH", 1.0)
+        if isinstance(action, dict) and isinstance(curr_state, dict):
+            for part, act_vals in action.items():
+                if "gripper" not in str(part).lower() or not isinstance(act_vals, dict):
+                    continue
+                cmd_dw = float(act_vals.get("width", 0.0) or 0.0)
+                curr_w = curr_state.get(part, {}).get("width") if isinstance(curr_state.get(part), dict) else None
+                prev_w = prev_state.get(part, {}).get("width") if isinstance(prev_state, dict) and isinstance(prev_state.get(part), dict) else None
+                if (
+                    cmd_dw < -0.5
+                    and isinstance(curr_w, (int, float))
+                    and float(curr_w) < empty_width
+                    and (prev_w is None or float(prev_w) >= empty_width + 0.5)
+                ):
+                    notes.append(
+                        f"Physical check: the gripper closed almost completely (width={float(curr_w):.1f} cm), "
+                        "which usually means it missed or slipped off the object. Verify in the wrist camera before "
+                        "lifting; if empty, reopen and re-align."
+                    )
+                    break
+
+        # 2. Consecutive stopped or jammed-motion detection.
+        disp_cm = self._max_arm_delta_cm(prev_state, curr_state)
+        cmd_cm = self._commanded_arm_move_cm(action)
+        streak = getattr(self, "_consecutive_stopped", 0)
+        if outcome == "stopped" and (streak >= 2 or (cmd_cm >= 3.0 and disp_cm is not None and disp_cm < 1.5)):
+            disp_str = f"{disp_cm:.1f} cm" if disp_cm is not None else "minimal"
+            notes.append(
+                f"Physical check: motion was blocked ({streak}x stopped, actual displacement {disp_str}). "
+                "Do not repeat the same blocked direction; consider retracting (+z) or adjusting the approach position."
+            )
+
+        return " ".join(notes) if notes else None
+
     @classmethod
     def _turn_think_budget_config(cls) -> tuple[int, int, int, int, str, str]:
         """Optional per-turn thinking cap controlled via env vars (disabled when PEAR_TURN_THINK_BUDGET <= 0).
@@ -170,15 +277,24 @@ class PearAgentLoop(ToolAgentLoop):
         return think_budget, start_turn, wrapup_budget, answer_budget, soft_prompt, close_suffix
 
     @classmethod
-    def _mid_turn_think_hint(cls, next_turn: int, prev_outcome: str | None) -> str | None:
+    def _mid_turn_think_hint(
+        cls,
+        next_turn: int,
+        prev_outcome: str | None,
+        *,
+        min_arm_z: float | None = None,
+        has_phys_feedback: bool = False,
+    ) -> str | None:
         """Optional intermediate-turn depth reduction directive appended to new user observations (Prefix-Cache safe).
 
         Controlled by:
-        - ``PEAR_MID_THINK_MODE``: ``off`` (default) | ``all`` | ``adaptive`` (lighter cue on ``stopped`` outcomes)
+        - ``PEAR_MID_THINK_MODE``: ``off`` (default) | ``all`` | ``adaptive`` (free-space ``low``; lifts ``low``
+          in low-altitude contact zone ``z <= PEAR_MID_THINK_CONTACT_Z`` or on physical anomaly; ``medium`` on ``stopped``)
         - ``PEAR_MID_THINK_START_TURN`` (default ``1``, keeping Turn 0 at full depth)
         - ``PEAR_MID_THINK_END_TURN`` (default ``0`` = no upper bound)
         - ``PEAR_MID_THINK_EFFORT`` (default ``low``; also supports ``medium``)
-        - ``PEAR_MID_THINK_HINT`` / ``PEAR_MID_THINK_STOPPED_HINT``: custom text overrides
+        - ``PEAR_MID_THINK_CONTACT_Z`` (default ``12.0`` cm; ``<= 0`` disables altitude gating)
+        - ``PEAR_MID_THINK_HINT`` / ``PEAR_MID_THINK_STOPPED_HINT`` / ``PEAR_MID_THINK_CONTACT_HINT``: text overrides
         """
         mode = (os.environ.get("PEAR_MID_THINK_MODE") or "off").strip().lower()
         if mode in ("", "off", "0", "false", "none"):
@@ -198,14 +314,26 @@ class PearAgentLoop(ToolAgentLoop):
             if raw_hint is None
             else raw_hint.replace("\\n", "\n")
         )
-        if mode == "all" or prev_outcome == "reached":
+        if mode == "all":
             return normal_hint or None
 
-        raw_stopped = os.environ.get("PEAR_MID_THINK_STOPPED_HINT")
-        stopped_hint = (
-            cls.DEFAULT_MID_THINK_STOPPED_HINT if raw_stopped is None else raw_stopped.replace("\\n", "\n")
-        )
-        return stopped_hint or None
+        # Adaptive mode: protect precision during recovery, physical anomalies, or low-altitude contact/grasp/drop.
+        if prev_outcome != "reached":
+            raw_stopped = os.environ.get("PEAR_MID_THINK_STOPPED_HINT")
+            stopped_hint = (
+                cls.DEFAULT_MID_THINK_STOPPED_HINT if raw_stopped is None else raw_stopped.replace("\\n", "\n")
+            )
+            return stopped_hint or None
+
+        if has_phys_feedback:
+            return None
+
+        contact_z = cls._env_float("PEAR_MID_THINK_CONTACT_Z", 12.0)
+        if contact_z > 0 and min_arm_z is not None and min_arm_z <= contact_z:
+            raw_contact = os.environ.get("PEAR_MID_THINK_CONTACT_HINT")
+            return raw_contact.replace("\\n", "\n") if raw_contact else None
+
+        return normal_hint or None
 
     @staticmethod
     def _append_mid_turn_hint(content: Any, hint: str | None) -> Any:
@@ -318,6 +446,8 @@ class PearAgentLoop(ToolAgentLoop):
         forced_think_close = False
         mid_think_hinted = bool(getattr(self, "_mid_think_hinted_next", False))
         self._mid_think_hinted_next = False
+        phys_feedback_triggered = bool(getattr(self, "_phys_feedback_next", False))
+        self._phys_feedback_next = False
 
         base_generate = super()._handle_generating_state
         await base_generate(agent_data, {**sampling_params, "max_tokens": phase1_max_tokens}, ignore_termination)
@@ -401,6 +531,7 @@ class PearAgentLoop(ToolAgentLoop):
             soft_think_prompted=soft_think_prompted,
             forced_think_close=forced_think_close,
             mid_think_hinted=mid_think_hinted,
+            phys_feedback_triggered=phys_feedback_triggered,
         )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
@@ -439,12 +570,28 @@ class PearAgentLoop(ToolAgentLoop):
             self.end_reason = EndReason.ENV
             return AgentState.TERMINATED
 
-        hint = self._mid_turn_think_hint(self.episode.num_chunks, result.get("outcome"))
-        if hint:
-            content = self._append_mid_turn_hint(content, hint)
-            self._mid_think_hinted_next = True
+        outcome = result.get("outcome")
+        curr_state = result.get("state")
+        if outcome == "stopped":
+            self._consecutive_stopped = getattr(self, "_consecutive_stopped", 0) + 1
         else:
-            self._mid_think_hinted_next = False
+            self._consecutive_stopped = 0
+
+        phys_note = self._detect_physical_feedback(action, getattr(self, "_prev_state", None), curr_state, outcome)
+        self._prev_state = curr_state
+        self._phys_feedback_next = bool(phys_note)
+
+        hint = self._mid_turn_think_hint(
+            self.episode.num_chunks,
+            outcome,
+            min_arm_z=self._extract_min_arm_z(curr_state),
+            has_phys_feedback=bool(phys_note),
+        )
+        self._mid_think_hinted_next = bool(hint)
+
+        combined_guidance = "\n".join(part for part in (phys_note, hint) if part)
+        if combined_guidance:
+            content = self._append_mid_turn_hint(content, combined_guidance)
 
         return await self._resume_generating(agent_data, {"role": "user", "content": content})
 
@@ -461,6 +608,7 @@ class PearAgentLoop(ToolAgentLoop):
         soft_think_prompted: bool = False,
         forced_think_close: bool = False,
         mid_think_hinted: bool = False,
+        phys_feedback_triggered: bool = False,
     ) -> None:
         """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<pid>.jsonl: the episode's
         uid and env args, the turn, its text, and lightweight token/latency diagnostics."""
@@ -490,6 +638,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "soft_think_prompted": soft_think_prompted,
                 "forced_think_close": forced_think_close,
                 "mid_think_hinted": mid_think_hinted,
+                "phys_feedback_triggered": phys_feedback_triggered,
                 "cum_response_tokens": cum_response_tokens,
                 "cum_generated_tokens": cum_generated_tokens,
                 "cum_obs_tokens": cum_response_tokens - cum_generated_tokens,

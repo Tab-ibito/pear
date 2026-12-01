@@ -119,6 +119,7 @@ if [ -n "${PEAR_MID_THINK_MODE:-}" ] && [ "${PEAR_MID_THINK_MODE}" != "off" ]; t
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_START_TURN='${PEAR_MID_THINK_START_TURN:-1}'"
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_END_TURN='${PEAR_MID_THINK_END_TURN:-0}'"
     "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_EFFORT='${PEAR_MID_THINK_EFFORT:-low}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_CONTACT_Z='${PEAR_MID_THINK_CONTACT_Z:-12.0}'"
   )
   if [ "${PEAR_MID_THINK_HINT+set}" = "set" ]; then
     THINK_BUDGET_ARGS+=(
@@ -130,6 +131,17 @@ if [ -n "${PEAR_MID_THINK_MODE:-}" ] && [ "${PEAR_MID_THINK_MODE}" != "off" ]; t
       "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_STOPPED_HINT='${PEAR_MID_THINK_STOPPED_HINT}'"
     )
   fi
+  if [ "${PEAR_MID_THINK_CONTACT_HINT+set}" = "set" ]; then
+    THINK_BUDGET_ARGS+=(
+      "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_MID_THINK_CONTACT_HINT='${PEAR_MID_THINK_CONTACT_HINT}'"
+    )
+  fi
+fi
+if [ -n "${PEAR_PHYS_FEEDBACK:-}" ] && [ "${PEAR_PHYS_FEEDBACK}" != "0" ]; then
+  THINK_BUDGET_ARGS+=(
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_PHYS_FEEDBACK='${PEAR_PHYS_FEEDBACK}'"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.PEAR_EMPTY_GRASP_WIDTH='${PEAR_EMPTY_GRASP_WIDTH:-1.0}'"
+  )
 fi
 if [ -n "${PEAR_REASONING_EFFORT:-}" ]; then
   THINK_BUDGET_ARGS+=(

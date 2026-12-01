@@ -1,0 +1,59 @@
+{
+  "episodes": [
+    {
+      "suite": [
+        "libero_10"
+      ],
+      "task_id": [
+        3
+      ],
+      "trial_id": [
+        0
+      ]
+    },
+    {
+      "suite": [
+        "libero_10"
+      ],
+      "task_id": [
+        8
+      ],
+      "trial_id": [
+        3
+      ]
+    },
+    {
+      "suite": [
+        "libero_10"
+      ],
+      "task_id": [
+        0
+      ],
+      "trial_id": [
+        5
+      ]
+    },
+    {
+      "suite": [
+        "libero_10"
+      ],
+      "task_id": [
+        1
+      ],
+      "trial_id": [
+        5
+      ]
+    },
+    {
+      "suite": [
+        "libero_10"
+      ],
+      "task_id": [
+        2
+      ],
+      "trial_id": [
+        1
+      ]
+    }
+  ]
+}

@@ -243,6 +243,7 @@ class TurnInfo:
     soft_think_prompted: bool = False
     forced_think_close: bool = False
     mid_think_hinted: bool = False
+    phys_feedback_triggered: bool = False
     action: Any = None
     outcome: str | None = None
     executed_steps: int = 0
@@ -547,6 +548,7 @@ def load_run_episodes(
                     soft_think_prompted=bool(t_row.get("soft_think_prompted", False)) if t_row else False,
                     forced_think_close=bool(t_row.get("forced_think_close", False)) if t_row else False,
                     mid_think_hinted=bool(t_row.get("mid_think_hinted", False)) if t_row else False,
+                    phys_feedback_triggered=bool(t_row.get("phys_feedback_triggered", False)) if t_row else False,
                     action=action_obj,
                     outcome=a_row.get("outcome") if a_row else None,
                     executed_steps=int(a_row.get("executed", 0)) if a_row else 0,
@@ -775,6 +777,7 @@ def analyze_group(
     soft_think_prompted_turns = sum(1 for t in all_turns if t.soft_think_prompted)
     forced_think_close_turns = sum(1 for t in all_turns if t.forced_think_close)
     mid_think_hinted_turns = sum(1 for t in all_turns if t.mid_think_hinted)
+    phys_feedback_turns = sum(1 for t in all_turns if t.phys_feedback_triggered)
 
     context_metrics = {
         "token_sources": dict(token_sources),
@@ -816,6 +819,10 @@ def analyze_group(
         "mid_think_hinted_turns": mid_think_hinted_turns,
         "mid_think_hinted_turn_pct": (
             round(100.0 * mid_think_hinted_turns / len(all_turns), 2) if all_turns else None
+        ),
+        "phys_feedback_turns": phys_feedback_turns,
+        "phys_feedback_turn_pct": (
+            round(100.0 * phys_feedback_turns / len(all_turns), 2) if all_turns else None
         ),
         "by_turn_bucket": by_turn_bucket,
     }
@@ -1191,14 +1198,21 @@ def render_markdown(summary: dict[str, Any]) -> str:
         f">=95%: {ct['episodes_over_95pct_budget']})",
         f"- **Unfinished `<think>` turns**: {ct['unfinished_think_turns']} ({_fmt(ct['unfinished_think_turn_pct'], '%')})",
     ]
-    if ct["soft_think_prompted_turns"] or ct["forced_think_close_turns"] or ct["mid_think_hinted_turns"]:
+    if (
+        ct["soft_think_prompted_turns"]
+        or ct["forced_think_close_turns"]
+        or ct["mid_think_hinted_turns"]
+        or ct["phys_feedback_turns"]
+    ):
         lines.append(
             f"- **Thinking control triggers**: soft_wrapup={ct['soft_think_prompted_turns']} "
             f"({_fmt(ct['soft_think_prompted_turn_pct'], '%')}), "
             f"forced_close={ct['forced_think_close_turns']} "
             f"({_fmt(ct['forced_think_close_turn_pct'], '%')}), "
             f"mid_turn_hint={ct['mid_think_hinted_turns']} "
-            f"({_fmt(ct['mid_think_hinted_turn_pct'], '%')})"
+            f"({_fmt(ct['mid_think_hinted_turn_pct'], '%')}), "
+            f"phys_feedback={ct['phys_feedback_turns']} "
+            f"({_fmt(ct['phys_feedback_turn_pct'], '%')})"
         )
     lines += [
         "",

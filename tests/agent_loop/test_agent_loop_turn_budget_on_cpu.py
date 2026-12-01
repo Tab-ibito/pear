@@ -201,6 +201,8 @@ class ForcedCloseHarness:
 
 def test_default_soft_prompt_omits_think_end_marker():
     assert "</think>" not in PearAgentLoop.DEFAULT_THINK_SOFT_PROMPT
+    assert PearAgentLoop.DEFAULT_THINK_SOFT_PROMPT.endswith(":")
+    assert "finish my reasoning now" not in PearAgentLoop.DEFAULT_THINK_SOFT_PROMPT.lower()
 
 
 def test_turn_zero_keeps_unlimited_thinking(monkeypatch):
@@ -377,13 +379,46 @@ def test_mid_turn_think_hint_modes_and_window(monkeypatch):
     assert "set to low" in PearAgentLoop._mid_turn_think_hint(8, "stopped")
     assert PearAgentLoop._mid_turn_think_hint(9, "reached") is None
 
-    # Mode 'adaptive': low effort on 'reached', focused recovery cue on 'stopped' (or disabled if empty)
+    # Mode 'adaptive': low effort in free space, lifts low in contact zone (z <= 12) or on phys feedback, recovery on stopped
     monkeypatch.setenv("PEAR_MID_THINK_MODE", "adaptive")
     monkeypatch.setenv("PEAR_MID_THINK_END_TURN", "0")
-    assert "set to low" in PearAgentLoop._mid_turn_think_hint(3, "reached")
-    assert "stopped before reaching" in PearAgentLoop._mid_turn_think_hint(3, "stopped")
+    monkeypatch.setenv("PEAR_MID_THINK_CONTACT_Z", "12.0")
+    assert "set to low" in PearAgentLoop._mid_turn_think_hint(3, "reached", min_arm_z=22.0)
+    assert PearAgentLoop._mid_turn_think_hint(3, "reached", min_arm_z=8.5) is None
+    assert PearAgentLoop._mid_turn_think_hint(3, "reached", min_arm_z=22.0, has_phys_feedback=True) is None
+    assert "stopped before reaching" in PearAgentLoop._mid_turn_think_hint(3, "stopped", min_arm_z=5.0)
     monkeypatch.setenv("PEAR_MID_THINK_STOPPED_HINT", "")
-    assert PearAgentLoop._mid_turn_think_hint(3, "stopped") is None
+    assert PearAgentLoop._mid_turn_think_hint(3, "stopped", min_arm_z=5.0) is None
+
+
+def test_physical_feedback_detects_empty_grasp_and_blocked_motion(monkeypatch):
+    monkeypatch.setenv("PEAR_PHYS_FEEDBACK", "1")
+    monkeypatch.setenv("PEAR_EMPTY_GRASP_WIDTH", "1.0")
+
+    loop = object.__new__(PearAgentLoop)
+    loop._consecutive_stopped = 0
+
+    # Empty grasp: closed gripper from 8.0 down to 0.4
+    prev_state = {"arm": {"x": 60.0, "y": -9.0, "z": 5.5}, "gripper": {"width": 8.0}}
+    curr_state = {"arm": {"x": 60.0, "y": -9.0, "z": 5.5}, "gripper": {"width": 0.4}}
+    close_action = {"arm": {"x": 0, "y": 0, "z": 0}, "gripper": {"width": -5}}
+    note = loop._detect_physical_feedback(close_action, prev_state, curr_state, "reached")
+    assert note is not None and "width=0.4 cm" in note
+
+    # Normal successful grasp (width=4.2 cm): no warning
+    good_state = {"arm": {"x": 60.0, "y": -9.0, "z": 5.5}, "gripper": {"width": 4.2}}
+    assert loop._detect_physical_feedback(close_action, prev_state, good_state, "reached") is None
+
+    # Jammed single stopped move (commanded 10cm, moved 0.5cm)
+    loop._consecutive_stopped = 1
+    jam_state = {"arm": {"x": 60.5, "y": -9.0, "z": 5.5}, "gripper": {"width": 4.2}}
+    move_action = {"arm": {"x": 10, "y": 0, "z": 0}, "gripper": {"width": 0}}
+    jam_note = loop._detect_physical_feedback(move_action, prev_state, jam_state, "stopped")
+    assert jam_note is not None and "blocked" in jam_note
+
+    # Disabled when PEAR_PHYS_FEEDBACK=0
+    monkeypatch.setenv("PEAR_PHYS_FEEDBACK", "0")
+    assert loop._detect_physical_feedback(close_action, prev_state, curr_state, "reached") is None
 
 
 def test_append_mid_turn_hint_preserves_image_blocks():
