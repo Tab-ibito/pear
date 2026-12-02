@@ -136,7 +136,9 @@ def _load_candidate_episodes(run_dirs: list[str]) -> list[dict[str, Any]]:
     return candidates
 
 
-def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[str, Any] | None:
+def _replay_and_export(
+    ep: dict[str, Any], out_dir: Path, ep_idx: int, max_prefix_cum_tokens: int = 0
+) -> dict[str, Any] | None:
     env_args = ep["env"]
     suite = env_args["suite"]
     task_id = env_args["task_id"]
@@ -176,10 +178,23 @@ def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[s
 
         _append_user_obs(observation, 0)
 
+        turns_to_run = list(zip(ep["turns"], ep["actions"]))
+        is_prefix = False
+        if max_prefix_cum_tokens > 0 and ep["cum_response_tokens"] > max_prefix_cum_tokens:
+            fit_turns = [
+                (t_row, a_row)
+                for t_row, a_row in turns_to_run
+                if int(t_row.get("cum_response_tokens") or 0) <= max_prefix_cum_tokens
+            ]
+            if len(fit_turns) < 3:
+                return None
+            turns_to_run = fit_turns
+            is_prefix = True
+
         executed_total = 0
         done = False
         outcome = "unknown"
-        for idx, (t_row, a_row) in enumerate(zip(ep["turns"], ep["actions"])):
+        for idx, (t_row, a_row) in enumerate(turns_to_run):
             reasoning, answer = _split_assistant_turn(t_row["text"])
             if not answer:
                 return None
@@ -193,21 +208,24 @@ def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[s
             executed_total += len(step_actions)
             if done:
                 break
-            if idx + 1 < len(ep["turns"]):
+            if idx + 1 < len(turns_to_run):
                 observation = env.scene.env._get_observations(force_update=True)
                 _append_user_obs(observation, idx + 1)
 
-        replayed_success = bool(done and outcome == "done")
-        if not replayed_success:
-            return None
+        if not is_prefix:
+            replayed_success = bool(done and outcome == "done")
+            if not replayed_success:
+                return None
 
+        used_turns = [t for t, _ in turns_to_run]
         return {
             "id": f"ep{ep_idx:04d}_{suite}_t{task_id}_r{trial_id}",
             "uid": ep["uid"],
             "env": env_args,
-            "num_turns": len(ep["turns"]),
-            "think_tokens": ep["think_tokens"],
-            "cum_response_tokens": ep["cum_response_tokens"],
+            "is_prefix": is_prefix,
+            "num_turns": len(used_turns),
+            "think_tokens": sum(int(t.get("think_tokens") or 0) for t in used_turns),
+            "cum_response_tokens": int(used_turns[-1].get("cum_response_tokens") or ep["cum_response_tokens"]),
             "num_images": len(image_paths),
             "messages": messages,
         }
@@ -220,11 +238,18 @@ def main() -> None:
     parser.add_argument("--run-dirs", nargs="+", required=True, help="One or more pure No-harness run directories.")
     parser.add_argument("--out-dir", required=True, help="Output directory for train.jsonl, images/, and stats.json.")
     parser.add_argument("--max-trial-id", type=int, default=29, help="Keep only trial_id <= this value (train split).")
+    parser.add_argument("--max-task-id", type=int, default=-1, help="If >=0, keep only task_id <= this value.")
     parser.add_argument(
         "--max-cum-tokens",
         type=int,
         default=18000,
         help="Max cumulative response tokens per trajectory to fit single-GPU 48GB QLoRA.",
+    )
+    parser.add_argument(
+        "--prefix-max-cum-tokens",
+        type=int,
+        default=0,
+        help="If > max-cum-tokens, also allow successful episodes up to this total length by exporting their prefix <= max-cum-tokens.",
     )
     parser.add_argument(
         "--top-k-per-task",
@@ -245,13 +270,15 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     all_cands = _load_candidate_episodes(args.run_dirs)
+    eff_max_cum = max(args.max_cum_tokens, args.prefix_max_cum_tokens)
     passed = [
         ep
         for ep in all_cands
         if ep["success"]
         and ep["end_reason"] == "env"
         and ep["env"]["trial_id"] <= args.max_trial_id
-        and ep["cum_response_tokens"] <= args.max_cum_tokens
+        and (args.max_task_id < 0 or ep["env"]["task_id"] <= args.max_task_id)
+        and ep["cum_response_tokens"] <= eff_max_cum
     ]
 
     by_task: dict[tuple[str, int], list[dict[str, Any]]] = collections.defaultdict(list)
@@ -282,7 +309,9 @@ def main() -> None:
     train_path = out_dir / "train.jsonl"
     with open(train_path, "w") as out_f:
         for idx, ep in enumerate(selected):
-            rec = _replay_and_export(ep, out_dir, idx)
+            rec = _replay_and_export(
+                ep, out_dir, idx, max_prefix_cum_tokens=args.max_cum_tokens if args.prefix_max_cum_tokens > 0 else 0
+            )
             if rec is None:
                 replay_failures += 1
                 print(f"  [SKIP] replay mismatch: {ep['env']} uid={ep['uid'][:8]}", flush=True)

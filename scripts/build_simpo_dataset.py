@@ -126,8 +126,17 @@ def main() -> None:
     parser.add_argument("--chosen-jsonl", required=True, help="Path to chosen train.jsonl from build_rft_dataset.py.")
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--max-trial-id", type=int, default=9)
+    parser.add_argument("--max-task-id", type=int, default=-1, help="If >=0, keep only task_id <= this value (strict unseen-task split).")
     parser.add_argument("--min-ot-tokens", type=int, default=2500, help="Min think tokens to qualify as overthinking.")
+    parser.add_argument("--min-t0-ot-tokens", type=int, default=4500, help="Min turn_0 think tokens to qualify as overthinking.")
+    parser.add_argument("--max-ot-per-ep", type=int, default=1, help="Max overthinking turns to extract per episode.")
     parser.add_argument("--max-cum-tokens", type=int, default=17500, help="Max prefix cum tokens for 48GB QLoRA.")
+    parser.add_argument(
+        "--pair-mode",
+        choices=("chosen", "union"),
+        default="chosen",
+        help="'chosen': 1 pair per chosen; 'union': also ensure every exported rejected overthinking turn is paired.",
+    )
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -140,21 +149,24 @@ def main() -> None:
     for ep in all_eps:
         if ep["env"]["trial_id"] > args.max_trial_id:
             continue
-        # Select overthinking turns (prefer turn >= 1, else turn 0 if >= 4500 tok) fitting within max_cum_tokens
+        if args.max_task_id >= 0 and ep["env"]["task_id"] > args.max_task_id:
+            continue
+        # Select overthinking turns fitting within max_cum_tokens
         ot_turns = [
             (idx, t)
             for idx, t in enumerate(ep["turns"])
             if int(t.get("cum_response_tokens") or 0) <= args.max_cum_tokens
             and (
                 (idx >= 1 and int(t.get("think_tokens") or 0) >= args.min_ot_tokens)
-                or (idx == 0 and int(t.get("think_tokens") or 0) >= max(4500, args.min_ot_tokens))
+                or (idx == 0 and int(t.get("think_tokens") or 0) >= max(args.min_t0_ot_tokens, args.min_ot_tokens))
             )
         ]
         if not ot_turns:
             continue
-        if (not ep["success"]) or ep["think_tokens"] >= 14000:
-            best_idx, _ = max(ot_turns, key=lambda x: int(x[1].get("think_tokens") or 0))
-            rej_cands.append((ep, best_idx))
+        if (not ep["success"]) or ep["think_tokens"] >= 12000:
+            ot_turns.sort(key=lambda x: -int(x[1].get("think_tokens") or 0))
+            for best_idx, _ in ot_turns[: max(1, args.max_ot_per_ep)]:
+                rej_cands.append((ep, best_idx))
 
     print(
         f"Loaded {len(chosen_records)} chosen trajectories and {len(rej_cands)} overthinking rejected prefixes.",
@@ -191,6 +203,7 @@ def main() -> None:
     rr_global = 0
     same_task_cnt = 0
 
+    used_rej_ids: set[str] = set()
     for c in chosen_records:
         tk = (c["env"]["suite"], c["env"]["task_id"])
         st_name = c["env"]["suite"]
@@ -209,7 +222,7 @@ def main() -> None:
             r = exported_rej[rr_global % len(exported_rej)]
             rr_global += 1
             match_type = "cross_suite"
-
+        used_rej_ids.add(r["id"])
         pairs.append(
             {
                 "match_type": match_type,
@@ -219,6 +232,43 @@ def main() -> None:
                 "rejected": r,
             }
         )
+
+    if args.pair_mode == "union":
+        chosen_by_task: dict[tuple[str, int], list[dict[str, Any]]] = collections.defaultdict(list)
+        chosen_by_suite: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+        for c in chosen_records:
+            chosen_by_task[(c["env"]["suite"], c["env"]["task_id"])].append(c)
+            chosen_by_suite[c["env"]["suite"]].append(c)
+        rr_ct: dict[tuple[str, int], int] = collections.defaultdict(int)
+        rr_cs: dict[str, int] = collections.defaultdict(int)
+        rr_cg = 0
+        for r in exported_rej:
+            if r["id"] in used_rej_ids:
+                continue
+            tk = (r["env"]["suite"], r["env"]["task_id"])
+            st_name = r["env"]["suite"]
+            if chosen_by_task[tk]:
+                c = chosen_by_task[tk][rr_ct[tk] % len(chosen_by_task[tk])]
+                rr_ct[tk] += 1
+                match_type = "same_task_union"
+                same_task_cnt += 1
+            elif chosen_by_suite[st_name]:
+                c = chosen_by_suite[st_name][rr_cs[st_name] % len(chosen_by_suite[st_name])]
+                rr_cs[st_name] += 1
+                match_type = "same_suite_union"
+            else:
+                c = chosen_records[rr_cg % len(chosen_records)]
+                rr_cg += 1
+                match_type = "cross_suite_union"
+            pairs.append(
+                {
+                    "match_type": match_type,
+                    "chosen_root": chosen_root,
+                    "rejected_root": str(out_dir.resolve()),
+                    "chosen": c,
+                    "rejected": r,
+                }
+            )
 
     pairs_path = out_dir / "simpo_pairs.jsonl"
     with open(pairs_path, "w") as f:
