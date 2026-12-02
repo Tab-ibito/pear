@@ -26,6 +26,7 @@ import gc
 import json
 import math
 import random
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,8 @@ import torch
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 
-from scripts.train_qlora_rft import _build_assistant_only_labels, _cosine_lr, _prepare_sample
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from train_qlora_rft import _build_assistant_only_labels, _cosine_lr, _prepare_sample
 
 ATTN_MLP_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
