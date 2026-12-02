@@ -27,12 +27,15 @@ import collections
 import glob
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from PIL import Image
 
 from pear.agent_loop.protocol import JsonBlockProtocol
+from pear.envs.libero.controller import MotionController
 from pear.envs.libero.env import LiberoEnv
 
 SYSTEM_PROMPT_TEMPLATE = (Path(__file__).resolve().parents[1] / "pear" / "envs" / "system_prompt.md").read_text()
@@ -143,29 +146,39 @@ def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[s
     img_dir.mkdir(parents=True, exist_ok=True)
 
     env = LiberoEnv(suite=suite, task_id=task_id, trial_id=trial_id)
+    max_step_n = env.MAX_STEP_N_BY_SUITE[suite]
     try:
-        result = env.open()
+        observation = env._open_scene()
+        instruction = re.sub(
+            r"\b(left|right)\b",
+            lambda match: env.MIRRORED_SIDE_BY_SIDE[match.group(1)],
+            str(env._benchmark().get_task(task_id).language),
+        )
         sys_prompt = JsonBlockProtocol.system_prompt(
-            SYSTEM_PROMPT_TEMPLATE, LiberoEnv.environment_prompt(result), result["instruction"]
+            SYSTEM_PROMPT_TEMPLATE, LiberoEnv.environment_prompt({"instruction": instruction}), instruction
         )
         messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
         image_paths: list[str] = []
 
-        def _append_user_obs(res: dict[str, Any], turn_idx: int) -> None:
-            text = JsonBlockProtocol.turn_text(res["state"], REMINDER)
+        def _append_user_obs(obs: dict[str, np.ndarray], turn_idx: int) -> None:
+            state = MotionController.state(env.scene, obs)
+            text = JsonBlockProtocol.turn_text(state, REMINDER)
             blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
-            for cam_name, img in zip(LiberoEnv.CAMERAS, res["images"]):
+            for cam_name in env.CAMERAS:
                 rel_path = f"images/{img_dir.name}/t{turn_idx:02d}_{cam_name}.png"
                 abs_path = out_dir / rel_path
-                pil_img = img if isinstance(img, Image.Image) else Image.fromarray(img)
-                pil_img.save(abs_path)
+                arr = np.ascontiguousarray(obs[env.OBSERVATION_KEY_BY_CAMERA[cam_name]][::-1, ::-1], dtype=np.uint8)
+                Image.fromarray(arr).save(abs_path)
                 image_paths.append(rel_path)
                 blocks.append({"type": "text", "text": f"[{cam_name}]"})
                 blocks.append({"type": "image", "image": rel_path})
             messages.append({"role": "user", "content": blocks})
 
-        _append_user_obs(result, 0)
+        _append_user_obs(observation, 0)
 
+        executed_total = 0
+        done = False
+        outcome = "unknown"
         for idx, (t_row, a_row) in enumerate(zip(ep["turns"], ep["actions"])):
             reasoning, answer = _split_assistant_turn(t_row["text"])
             if not answer:
@@ -173,15 +186,18 @@ def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[s
             messages.append({"role": "assistant", "reasoning_content": reasoning, "content": answer})
 
             action = a_row["action"]
-            result = env.step(action)
-            if result.get("done"):
+            with env._no_render():
+                observation, step_actions, _, done, outcome = MotionController(env.scene, observation, action).move(
+                    max_step_n - executed_total
+                )
+            executed_total += len(step_actions)
+            if done:
                 break
             if idx + 1 < len(ep["turns"]):
-                if result.get("images") is None:
-                    return None
-                _append_user_obs(result, idx + 1)
+                observation = env.scene.env._get_observations(force_update=True)
+                _append_user_obs(observation, idx + 1)
 
-        replayed_success = bool(result.get("done") and result.get("outcome") == "done")
+        replayed_success = bool(done and outcome == "done")
         if not replayed_success:
             return None
 
@@ -196,7 +212,7 @@ def _replay_and_export(ep: dict[str, Any], out_dir: Path, ep_idx: int) -> dict[s
             "messages": messages,
         }
     finally:
-        env.close()
+        env._close_scene()
 
 
 def main() -> None:
