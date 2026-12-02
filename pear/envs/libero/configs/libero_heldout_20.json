@@ -1,0 +1,11 @@
+{
+  "env_class": "pear.envs.libero.env.LiberoEnv",
+  "data_source": "suite",
+  "env": [
+    {
+      "suite": ["libero_spatial", "libero_object", "libero_goal", "libero_10"],
+      "task_id": [0, 1, 2, 3, 4],
+      "trial_id": [10]
+    }
+  ]
+}
