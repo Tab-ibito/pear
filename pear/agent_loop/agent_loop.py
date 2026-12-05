@@ -121,12 +121,61 @@ class PearAgentLoop(ToolAgentLoop):
 
         return state
 
+    @staticmethod
+    def _skip_think_config() -> tuple[int, str]:
+        """Optional diagnostic probe: force-close ``<think>`` before generation on ``turn >= start_turn``.
+
+        Disabled by default (``PEAR_SKIP_THINK_START_TURN=-1``). Set ``PEAR_SKIP_THINK_START_TURN=1`` to keep
+        Turn 0 full thinking and skip thinking on Turn >= 1, or ``0`` to skip all turns.
+        """
+        raw_start = os.environ.get("PEAR_SKIP_THINK_START_TURN", "")
+        start_turn = int(raw_start) if raw_start.strip() else -1
+        raw_prefix = os.environ.get("PEAR_SKIP_THINK_PREFIX")
+        prefix = "\n</think>\n\n" if raw_prefix is None else raw_prefix.replace("\\n", "\n")
+        return start_turn, prefix
+
+    async def _inject_forced_tokens(self, agent_data: AgentData, token_ids: list[int]) -> None:
+        """Appends forced tokens (e.g. ``\\n</think>\\n\\n``) into the continuous token stream."""
+        has_logprobs = bool(getattr(agent_data, "response_logprobs", None))
+        merge_result, response_mask, response_logprobs = await self.ct_merge_assistant_token(
+            agent_data.prompt_ids,
+            token_ids,
+            agent_data.response_mask,
+            agent_data.response_logprobs if has_logprobs else None,
+            assistant_logprobs=[0.0] * len(token_ids) if has_logprobs else None,
+        )
+        agent_data.prompt_ids = merge_result.token_ids
+        agent_data.response_mask = response_mask
+        if response_logprobs is not None:
+            agent_data.response_logprobs = response_logprobs
+        if getattr(agent_data, "response_topk_ids", None) is not None:
+            agent_data.response_topk_ids, agent_data.response_topk_log_probs = (
+                self.continuous_token_builder.align_response_topk(
+                    merge_result,
+                    agent_data.response_topk_ids,
+                    agent_data.response_topk_log_probs,
+                )
+            )
+
     async def _handle_generating_state(
         self, agent_data: AgentData, sampling_params: dict[str, Any], ignore_termination: bool = False
     ) -> AgentState:
         # verl's response so far = every token after the initial prompt (the mask has one entry per such token, 1 for
         # generated, 0 for injected); _resume_generating left room in it, so the turn gets at least one token. A turn
         # may use all of the episode's remaining budget: there is no cap per turn
+        current_turn = getattr(getattr(self, "episode", None), "num_chunks", 0)
+        skip_start_turn, skip_prefix = self._skip_think_config()
+        think_skipped = False
+        if skip_start_turn >= 0 and current_turn >= skip_start_turn and skip_prefix:
+            prefix_ids = list(
+                await self.loop.run_in_executor(
+                    None, lambda: self.tokenizer.encode(skip_prefix, add_special_tokens=False)
+                )
+            )
+            if prefix_ids and len(agent_data.response_mask) + len(prefix_ids) < self.response_budget:
+                await self._inject_forced_tokens(agent_data, prefix_ids)
+                think_skipped = True
+
         max_tokens = self.response_budget - len(agent_data.response_mask)
         prompt_tokens_before = len(getattr(agent_data, "prompt_ids", ()))
         start_time = time.monotonic()
@@ -137,6 +186,7 @@ class PearAgentLoop(ToolAgentLoop):
             agent_data,
             gen_seconds=time.monotonic() - start_time,
             prompt_tokens_before=prompt_tokens_before,
+            think_skipped=think_skipped,
         )
 
         # the state the base class returned is not used: the turn's outcome is read from what it left, in this order
@@ -187,6 +237,7 @@ class PearAgentLoop(ToolAgentLoop):
         *,
         gen_seconds: float | None = None,
         prompt_tokens_before: int | None = None,
+        think_skipped: bool = False,
     ) -> None:
         """Writes the turn the model just generated as one JSON line in $PEAR_LOG_DIR/turns_<pid>.jsonl: the episode's
         uid and env args, the turn, its text, and lightweight token/latency diagnostics."""
@@ -213,6 +264,7 @@ class PearAgentLoop(ToolAgentLoop):
                 "think_tokens": think_tokens,
                 "answer_tokens": answer_tokens,
                 "has_think_end": has_think_end,
+                "think_skipped": think_skipped,
                 "cum_response_tokens": cum_response_tokens,
                 "cum_generated_tokens": cum_generated_tokens,
                 "cum_obs_tokens": cum_response_tokens - cum_generated_tokens,
